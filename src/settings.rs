@@ -7,10 +7,16 @@ pub struct Config {
     pub family: String,
     pub size: u32,
     pub fg: u32,
+    pub auto_color: bool,
     pub bg: u32,
     pub opacity: u8,
     pub text_opacity: u8,
     pub topmost: bool,
+    pub smart_break: bool,
+    pub auto_turn: bool,
+    pub speed: u32,
+    pub click_through: bool,
+    pub snap: bool,
     pub keys: [String; 4],
 }
 
@@ -20,10 +26,16 @@ impl Default for Config {
             family: "Microsoft YaHei UI".into(),
             size: 16,
             fg: 0xdce9e3,
+            auto_color: true,
             bg: 0x14231f,
             opacity: 90,
             text_opacity: 100,
             topmost: true,
+            smart_break: true,
+            auto_turn: false,
+            speed: 400,
+            click_through: false,
+            snap: true,
             keys: [
                 "Ctrl+Alt+Left",
                 "Ctrl+Alt+Right",
@@ -41,6 +53,75 @@ impl Config {
     }
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Scene {
+    family: String,
+    size: u32,
+    fg: u32,
+    #[serde(default)]
+    auto_color: Option<bool>,
+    bg: u32,
+    opacity: u8,
+    text_opacity: u8,
+    topmost: bool,
+    pub rect: Option<[i32; 4]>,
+}
+
+impl Scene {
+    pub fn capture(config: &Config, rect: Option<[i32; 4]>) -> Self {
+        Self {
+            family: config.family.clone(),
+            size: config.size,
+            fg: config.fg,
+            auto_color: Some(config.auto_color),
+            bg: config.bg,
+            opacity: config.opacity,
+            text_opacity: config.text_opacity,
+            topmost: config.topmost,
+            rect,
+        }
+    }
+
+    pub fn preset(index: usize) -> Self {
+        let mut scene = Self::capture(&Config::default(), None);
+        scene.auto_color = None;
+        match index {
+            0 => {
+                scene.family = "Consolas".into();
+                scene.size = 14;
+                scene.fg = 0xbbc8bf;
+                scene.opacity = 0;
+            }
+            1 => {
+                scene.size = 15;
+                scene.fg = 0xd4d4d4;
+                scene.bg = 0x1e1e1e;
+                scene.opacity = 90;
+            }
+            _ => {
+                scene.size = 18;
+                scene.fg = 0x293832;
+                scene.bg = 0xf8f7f2;
+                scene.opacity = 100;
+            }
+        }
+        scene
+    }
+
+    pub fn apply(&self, config: &mut Config) {
+        config.family.clone_from(&self.family);
+        config.size = self.size.clamp(10, 64);
+        config.fg = self.fg;
+        if let Some(enabled) = self.auto_color {
+            config.auto_color = enabled;
+        }
+        config.bg = self.bg;
+        config.opacity = self.opacity.min(100);
+        config.text_opacity = self.text_opacity.clamp(10, 100);
+        config.topmost = self.topmost;
+    }
+}
+
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Settings {
@@ -48,6 +129,7 @@ pub struct Settings {
     pub last: Option<PathBuf>,
     pub positions: BTreeMap<PathBuf, usize>,
     pub bounds: Option<[f32; 4]>,
+    pub scenes: [Option<Scene>; 3],
 }
 
 impl Settings {
@@ -68,6 +150,7 @@ impl Settings {
         value.config.size = value.config.size.clamp(10, 64);
         value.config.opacity = value.config.opacity.min(100);
         value.config.text_opacity = value.config.text_opacity.clamp(10, 100);
+        value.config.speed = value.config.speed.clamp(100, 1200);
         value
     }
 

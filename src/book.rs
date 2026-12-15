@@ -30,6 +30,7 @@ fn decode(bytes: &[u8]) -> Result<String> {
 struct Layout {
     width: f32,
     rows: usize,
+    smart_break: bool,
 }
 
 #[derive(Default)]
@@ -51,6 +52,7 @@ pub struct Pager {
     links: HashMap<usize, Links>,
     rendered: Option<Page>,
     line_hint: usize,
+    smart_break: bool,
 }
 
 impl Pager {
@@ -83,6 +85,19 @@ impl Pager {
         self.links.clear();
         self.rendered = None;
         self.line_hint = 24;
+    }
+
+    pub fn set_smart_break(&mut self, enabled: bool) {
+        if self.smart_break != enabled {
+            self.smart_break = enabled;
+            self.invalidate_layout();
+        }
+    }
+
+    pub fn has_next(&self) -> bool {
+        self.rendered
+            .as_ref()
+            .is_some_and(|page| page.next.is_some())
     }
 
     pub fn page(
@@ -147,11 +162,18 @@ impl Pager {
     }
 
     pub fn next(&mut self) -> bool {
-        let Some(next) = self.rendered.as_ref().and_then(|page| page.next) else {
+        let Some((next, end)) = self
+            .rendered
+            .as_ref()
+            .and_then(|page| Some((page.next?, page.lines.last()?.end)))
+        else {
             return false;
         };
 
         self.connect(self.position, next);
+        if self.layout.is_some_and(|layout| layout.smart_break) {
+            self.links.entry(self.position).or_default().visible_end = Some(end);
+        }
         self.position = next;
         self.rendered = None;
         true
@@ -196,6 +218,7 @@ impl Pager {
         let layout = Layout {
             width: width.max(0.0),
             rows: rows.max(1),
+            smart_break: self.smart_break && rows <= 1,
         };
         if self.layout != Some(layout) {
             self.invalidate_layout();
@@ -289,7 +312,126 @@ fn line_after(
     let end = fit(cuts, start, layout.width, hint, |cut| {
         measure(&text[start..cut])
     });
+    let end = if layout.smart_break && end > start && after_break(text, end, limit) == end {
+        start + smart_end(&text[start..limit], end - start, *hint)
+    } else {
+        end
+    };
     start..end
+}
+
+fn smart_end(text: &str, fit: usize, graphemes: usize) -> usize {
+    let Some(following) = text[fit..].chars().next() else {
+        return fit;
+    };
+    let minimum = graphemes.saturating_mul(2).div_ceil(3);
+    let mut cuts = text[..fit].grapheme_indices(true).enumerate().peekable();
+    let mut paired = Vec::new();
+    let mut previous = None;
+    let mut sentence = 0;
+    let mut best = (0, 0);
+    let mut safe = fit;
+
+    while let Some((index, (offset, grapheme))) = cuts.next() {
+        let end = offset + grapheme.len();
+        let character = grapheme.chars().next().unwrap();
+        let next = cuts
+            .peek()
+            .and_then(|(_, (_, next))| next.chars().next())
+            .unwrap_or(following);
+        let pair = closing_pair(character);
+        let apostrophe = matches!(character, '\'' | '’')
+            && previous.is_some_and(char::is_alphanumeric)
+            && next.is_alphanumeric();
+        let closes = !apostrophe
+            && (paired.last() == Some(&character)
+                || is_closing_mark(character)
+                || (matches!(character, '"' | '\'')
+                    && previous.is_some_and(|previous: char| !previous.is_whitespace())
+                    && (next.is_whitespace() || punctuation_priority(next) > 0)));
+        let opens = !apostrophe && !closes && pair.is_some();
+
+        if opens {
+            if paired.is_empty() && index >= minimum && best.0 <= 1 {
+                best = (1, offset);
+            }
+            paired.extend(pair);
+        } else if closes && paired.last() == Some(&character) {
+            paired.pop();
+        }
+
+        let priority = punctuation_priority(character);
+        sentence = if closes {
+            sentence
+        } else if character == '.' && next.is_ascii_alphanumeric() {
+            0
+        } else {
+            priority
+        };
+
+        if index + 1 >= minimum
+            && !opens
+            && paired.last() != Some(&next)
+            && !sticks_to_previous(character, next)
+        {
+            safe = end;
+            if paired.is_empty() {
+                let priority = if sentence > 0 {
+                    sentence
+                } else if !character.is_whitespace() && next.is_whitespace() {
+                    1
+                } else {
+                    0
+                };
+                if priority > 0 && priority >= best.0 {
+                    best = (priority, end);
+                }
+            }
+        }
+
+        previous = Some(character);
+    }
+
+    if best.0 > 0 { best.1 } else { safe }
+}
+
+fn closing_pair(character: char) -> Option<char> {
+    Some(match character {
+        '“' => '”',
+        '‘' => '’',
+        '「' => '」',
+        '『' => '』',
+        '《' => '》',
+        '〈' => '〉',
+        '（' => '）',
+        '【' => '】',
+        '(' => ')',
+        '[' => ']',
+        '{' => '}',
+        '"' | '\'' => character,
+        _ => return None,
+    })
+}
+
+fn is_closing_mark(character: char) -> bool {
+    matches!(
+        character,
+        '”' | '’' | '」' | '』' | '》' | '〉' | '）' | '】' | ')' | ']' | '}'
+    )
+}
+
+fn punctuation_priority(character: char) -> u8 {
+    match character {
+        '。' | '！' | '？' | '!' | '?' | '.' | '…' => 3,
+        '，' | '、' | '；' | '：' | ',' | ';' | ':' => 2,
+        _ => 0,
+    }
+}
+
+fn sticks_to_previous(previous: char, next: char) -> bool {
+    punctuation_priority(next) > 0
+        || is_closing_mark(next)
+        || (matches!(next, '"' | '\'') && punctuation_priority(previous) > 0)
 }
 
 fn previous_start(
@@ -501,5 +643,71 @@ mod tests {
         );
         assert!(pager.next());
         assert_eq!(pager.position(), position);
+    }
+
+    #[test]
+    fn smart_break_keeps_sentence_punctuation_with_closed_quotes() {
+        for (text, expected, columns) in [
+            (
+                "前文结束。“你好！”后面还有很多字",
+                "前文结束。“你好！”",
+                11.0,
+            ),
+            ("今天天气真好，“你好！”雨停了", "今天天气真好，", 10.0),
+            ("He said \"Go!\" Then we left.", "He said \"Go!\"", 16.0),
+        ] {
+            let mut pager = Pager::default();
+            pager.set_smart_break(true);
+            let page = pager.page(text, columns, 1, width);
+            assert_eq!(&text[page[0].clone()], expected);
+            assert!(pager.has_next());
+        }
+    }
+
+    #[test]
+    fn smart_break_rejects_short_cuts_and_applies_only_to_single_lines() {
+        let text = "短。后面有许多没有标点的字";
+        let mut pager = Pager::default();
+        pager.set_smart_break(true);
+        assert_eq!(pager.page(text, 8.0, 1, width), vec![0..24]);
+
+        let text = "前面文字很多，后面还有别的内容";
+        let plain = Pager::default().page(text, 9.0, 2, width);
+        assert_eq!(pager.page(text, 9.0, 2, width), plain);
+    }
+
+    #[test]
+    fn smart_break_retains_page_boundaries_and_invalidates_on_changes() {
+        let text = "前面文字很多，后面还有别的内容。最后结束";
+        let mut pager = Pager::default();
+        pager.set_smart_break(true);
+        assert!(!pager.has_next());
+        let first = pager.page(text, 9.0, 1, width);
+        assert_eq!(&text[first[0].clone()], "前面文字很多，");
+        pager.set_smart_break(true);
+        assert!(pager.has_next());
+        assert!(pager.next());
+        let position = pager.position();
+        assert_eq!(position, first[0].end);
+        let second = pager.page(text, 9.0, 1, width);
+        assert_eq!(position, second[0].start);
+        assert!(pager.previous(text, 9.0, 1, width));
+        assert_eq!(pager.page(text, 9.0, 1, width), first);
+        assert!(pager.next());
+        assert_eq!(pager.page(text, 9.0, 1, width), second);
+
+        pager.set_smart_break(false);
+        assert!(!pager.has_next());
+        let reflowed = pager.page(text, 12.0, 1, width);
+        assert_eq!(reflowed[0].start, position);
+        assert!(pager.previous(text, 12.0, 1, width));
+        assert_eq!(pager.page(text, 12.0, 1, width)[0].end, position);
+        assert!(pager.next());
+        assert_eq!(pager.page(text, 12.0, 1, width), reflowed);
+        while pager.has_next() {
+            assert!(pager.next());
+            pager.page(text, 12.0, 1, width);
+        }
+        assert!(!pager.next());
     }
 }

@@ -59,6 +59,47 @@ pub fn show(hwnd: isize, visible: bool) {
     }
 }
 
+pub fn window_rect(handle: isize) -> Option<[i32; 4]> {
+    use windows_sys::Win32::{Foundation::RECT, UI::WindowsAndMessaging::GetWindowRect};
+    let mut rect = RECT::default();
+    (unsafe { GetWindowRect(handle as HWND, &mut rect) } != 0).then_some([
+        rect.left,
+        rect.top,
+        rect.right,
+        rect.bottom,
+    ])
+}
+
+pub fn restore_rect(handle: isize, [left, top, right, bottom]: [i32; 4]) -> bool {
+    use windows_sys::Win32::{
+        Foundation::RECT,
+        Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect},
+        UI::WindowsAndMessaging::SWP_NOZORDER,
+    };
+    let rect = RECT {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    let width = right.saturating_sub(left);
+    let height = bottom.saturating_sub(top);
+    unsafe {
+        width > 0
+            && height > 0
+            && !MonitorFromRect(&rect, MONITOR_DEFAULTTONULL).is_null()
+            && SetWindowPos(
+                handle as HWND,
+                null_mut(),
+                left,
+                top,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            ) != 0
+    }
+}
+
 pub fn choose_font(hwnd: isize, family: &str, size: u32) -> Option<(String, u32)> {
     let owner = hwnd as HWND;
     let dpi = unsafe {

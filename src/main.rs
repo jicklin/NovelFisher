@@ -2,6 +2,7 @@
 
 mod book;
 mod chapters;
+mod contrast;
 mod frame;
 mod native;
 mod panel;
@@ -11,12 +12,32 @@ mod tray;
 use book::Pager;
 use gpui::{prelude::*, *};
 use native::Hotkeys;
-use panel::Action;
-use settings::{Config, Settings};
-use std::path::PathBuf;
+use panel::{Action, Section};
+use settings::{Config, Scene, Settings};
+use std::{ops::Range, path::PathBuf, time::Duration};
+use unicode_segmentation::UnicodeSegmentation;
 
 const INTRO: &str =
     "浮页　右键打开设置，选择本地 TXT 小说。\n拖动文字移动窗口，拖动边缘调整大小，滚轮翻页。";
+
+fn reading_time(text: &str, lines: &[Range<usize>], speed: u32) -> Duration {
+    let mut count = 0u64;
+    let mut pause = 0;
+    for line in lines {
+        for glyph in text[line.clone()].graphemes(true) {
+            if glyph.trim().is_empty() {
+                continue;
+            }
+            count += 1;
+            pause += match glyph {
+                "。" | "！" | "？" | "." | "!" | "?" | "…" => 240,
+                "，" | "、" | "：" | "；" | "," | ":" | ";" => 100,
+                _ => 0,
+            };
+        }
+    }
+    Duration::from_millis((count * 60_000 / u64::from(speed.clamp(100, 1200)) + pause).max(900))
+}
 
 struct Reader {
     settings: Settings,
@@ -27,6 +48,10 @@ struct Reader {
     hotkeys: Hotkeys,
     visible: bool,
     pending_save: Option<Task<()>>,
+    auto_timer: Option<Task<()>>,
+    color_task: Option<Task<()>>,
+    sampled_color: Option<u32>,
+    panel_open: bool,
 }
 
 impl Reader {
@@ -37,6 +62,7 @@ impl Reader {
     }
 
     fn open(&mut self, path: PathBuf, text: String) {
+        self.auto_timer = None;
         let offset = self.settings.positions.get(&path).copied().unwrap_or(0);
         self.settings.last = Some(path);
         self.chapters = chapters::scan(&text);
@@ -80,12 +106,118 @@ impl Reader {
         }
     }
 
-    fn show(&mut self, window: &Window, visible: bool) {
+    fn show(&mut self, window: &mut Window, visible: bool) {
+        self.auto_timer = None;
+        if !visible {
+            self.color_task = None;
+        }
         self.visible = visible;
         native::show(native::hwnd(window), visible);
         if visible {
             native::topmost(native::hwnd(window), self.settings.config.topmost);
+            window.refresh();
         }
+    }
+
+    fn configure(
+        &mut self,
+        config: Config,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let old = &self.settings.config;
+        let handle = native::hwnd(window);
+        if config.click_through && !tray::available() {
+            return Some("托盘不可用，无法开启穿透".into());
+        }
+        if (old.click_through != config.click_through || old.snap != config.snap)
+            && !frame::configure(handle, config.click_through, config.snap)
+        {
+            return Some("无法更改窗口穿透或吸附状态".into());
+        }
+        if old.family != config.family || old.size != config.size {
+            self.pager.invalidate_layout();
+        }
+        if old.topmost != config.topmost {
+            native::topmost(handle, config.topmost);
+        }
+        if old.auto_color != config.auto_color
+            || old.bg != config.bg
+            || old.opacity != config.opacity
+        {
+            self.color_task = None;
+            self.sampled_color = None;
+        }
+        self.auto_timer = None;
+        self.pager.set_smart_break(config.smart_break);
+        tray::sync(&config);
+        self.settings.config = config;
+        cx.notify();
+        self.save(window)
+            .err()
+            .map(|_| "无法保存设置，请检查目录权限".to_string())
+    }
+
+    fn can_auto_turn(&self) -> bool {
+        self.settings.config.auto_turn
+            && self.settings.last.is_some()
+            && self.visible
+            && !self.panel_open
+            && self.pager.has_next()
+    }
+
+    fn text_color(&mut self, window: &Window, cx: &mut Context<Self>) -> u32 {
+        let config = &self.settings.config;
+        if !config.auto_color {
+            return config.fg;
+        }
+        if config.opacity == 100 {
+            return contrast::for_background(config.bg);
+        }
+        if self.visible && self.color_task.is_none() {
+            let handle = native::hwnd(window);
+            let mut previous = self.sampled_color;
+            self.color_task = Some(cx.spawn(async move |reader, cx| {
+                let mut interval = Duration::from_millis(80);
+                loop {
+                    cx.background_executor().timer(interval).await;
+                    interval = Duration::from_millis(400);
+                    let color = cx
+                        .background_executor()
+                        .spawn(async move { contrast::sample(handle, previous) })
+                        .await;
+                    if color.is_some() && color != previous {
+                        previous = color;
+                        if reader
+                            .update(cx, |reader, cx| {
+                                reader.sampled_color = color;
+                                cx.notify();
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }));
+        }
+        self.sampled_color
+            .unwrap_or_else(|| contrast::for_background(config.bg))
+    }
+
+    fn schedule_turn(&mut self, lines: &[Range<usize>], window: &Window, cx: &mut Context<Self>) {
+        if self.auto_timer.is_some() || !self.can_auto_turn() {
+            return;
+        }
+        let delay = reading_time(&self.book, lines, self.settings.config.speed);
+        self.auto_timer = Some(cx.spawn_in(window, async move |reader, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = reader.update_in(cx, |reader, window, cx| {
+                if reader.can_auto_turn() {
+                    reader.turn(true, window, cx);
+                }
+            });
+        }));
     }
 
     fn layout(&self, window: &Window) -> (f32, usize) {
@@ -128,6 +260,7 @@ impl Reader {
             self.pager.previous(&self.book, width, rows, measure)
         };
         if moved {
+            self.auto_timer = None;
             let _ = self.save(window);
             cx.notify();
         }
@@ -136,11 +269,16 @@ impl Reader {
 
 impl Render for Reader {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let config = &self.settings.config;
         let (width, rows) = self.layout(window);
-        let ranges = self
-            .pager
-            .page(&self.book, width, rows, Self::measure(config, window));
+        let ranges = self.pager.page(
+            &self.book,
+            width,
+            rows,
+            Self::measure(&self.settings.config, window),
+        );
+        self.schedule_turn(&ranges, window, cx);
+        let foreground = self.text_color(window, cx);
+        let config = &self.settings.config;
         let line_height = px(config.line_height());
         let alpha = config.opacity as u32 * 255 / 100;
         div()
@@ -176,7 +314,7 @@ impl Render for Reader {
                     .px(px(10.))
                     .pt(px(3.))
                     .text_color(rgba(
-                        (config.fg << 8) | (config.text_opacity as u32 * 255 / 100),
+                        (foreground << 8) | (config.text_opacity as u32 * 255 / 100),
                     ))
                     .font_family(config.family.clone())
                     .text_size(px(config.size as f32))
@@ -192,11 +330,13 @@ impl Render for Reader {
 }
 
 struct Panel {
+    section: Section,
     directory: Option<UniformListScrollHandle>,
     reader: WindowHandle<Reader>,
     focus: FocusHandle,
     recording: Option<usize>,
     error: Option<String>,
+    notice: Option<String>,
 }
 
 impl Panel {
@@ -211,23 +351,12 @@ impl Panel {
         self.error = self
             .reader
             .update(cx, |reader, window, cx| {
-                let old = &reader.settings.config;
-                if old.family != config.family || old.size != config.size {
-                    reader.pager.invalidate_layout();
-                    let viewport = window.viewport_size();
-                    if viewport.height < px(config.line_height() + 6.) {
-                        window.resize(size(viewport.width, px(config.line_height() + 6.)));
-                    }
+                let viewport = window.viewport_size();
+                let minimum_height = px(config.line_height() + 6.);
+                if reader.settings.config.size != config.size && viewport.height < minimum_height {
+                    window.resize(size(viewport.width, minimum_height));
                 }
-                if old.topmost != config.topmost {
-                    native::topmost(native::hwnd(window), config.topmost);
-                }
-                reader.settings.config = config;
-                cx.notify();
-                reader
-                    .save(window)
-                    .err()
-                    .map(|_| "无法保存设置，请检查目录权限".to_string())
+                reader.configure(config, window, cx)
             })
             .ok()
             .flatten();
@@ -242,7 +371,16 @@ impl Panel {
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(index) = self.recording else {
-            if event.keystroke.key == "escape" && self.directory.take().is_some() {
+            if self.directory.is_none()
+                && event.keystroke.modifiers.control
+                && event.keystroke.key == "tab"
+            {
+                self.act(
+                    Action::Navigate(self.section.next(event.keystroke.modifiers.shift)),
+                    window,
+                    cx,
+                );
+            } else if event.keystroke.key == "escape" && self.directory.take().is_some() {
                 cx.notify();
             } else if event.keystroke.key == "escape" {
                 window.remove_window();
@@ -281,6 +419,7 @@ impl Panel {
     fn act(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         let (mut config, _) = self.snapshot(cx);
         self.error = None;
+        self.notice = None;
         cx.notify();
         if let Action::Record(index) = action {
             self.recording = Some(index);
@@ -292,6 +431,10 @@ impl Panel {
         }
         let hwnd = native::hwnd(window);
         match action {
+            Action::Navigate(section) => {
+                self.section = section;
+                return;
+            }
             Action::Open => return self.choose(cx),
             Action::Directory => {
                 if self.directory.take().is_none() {
@@ -340,7 +483,8 @@ impl Panel {
                                     config.size = size.clamp(10, 64);
                                 }
                                 Action::Foreground => {
-                                    config.fg = native::choose_color(hwnd, config.fg)?
+                                    config.fg = native::choose_color(hwnd, config.fg)?;
+                                    config.auto_color = false;
                                 }
                                 Action::Background => {
                                     config.bg = native::choose_color(hwnd, config.bg)?
@@ -360,7 +504,59 @@ impl Panel {
             Action::Size(delta) => config.size = (config.size as i32 + delta).clamp(10, 64) as u32,
             Action::Opacity(value) => config.opacity = value.min(100),
             Action::TextOpacity(value) => config.text_opacity = value.clamp(10, 100),
+            Action::AutoColor => config.auto_color = !config.auto_color,
             Action::Topmost => config.topmost = !config.topmost,
+            Action::AutoTurn => config.auto_turn = !config.auto_turn,
+            Action::Speed(delta) => {
+                config.speed = (config.speed as i32 + delta).clamp(100, 1200) as u32
+            }
+            Action::SmartBreak => config.smart_break = !config.smart_break,
+            Action::ClickThrough => config.click_through = !config.click_through,
+            Action::Snap => config.snap = !config.snap,
+            Action::SaveScene(index) => {
+                let saved = self
+                    .reader
+                    .update(cx, |reader, window, _| {
+                        let Some(rect) = native::window_rect(native::hwnd(window)) else {
+                            return false;
+                        };
+                        reader.settings.scenes[index] = Some(Scene::capture(&config, Some(rect)));
+                        reader.save(window).is_ok()
+                    })
+                    .unwrap_or(false);
+                if saved {
+                    self.notice =
+                        Some(format!("已保存{}预设", ["终端", "编辑器", "浏览器"][index]));
+                } else {
+                    self.error = Some("无法保存预设".into());
+                }
+                return;
+            }
+            Action::LoadScene(index) => {
+                let Ok(reader) = self.reader.read(cx) else {
+                    return;
+                };
+                let scene = reader.settings.scenes[index]
+                    .clone()
+                    .unwrap_or_else(|| Scene::preset(index));
+                scene.apply(&mut config);
+                let height = config.line_height() * [1., 2., 6.][index] + 6.;
+                self.error =
+                    self.reader
+                        .update(cx, |reader, window, cx| {
+                            if !scene.rect.is_some_and(|rect| {
+                                native::restore_rect(native::hwnd(window), rect)
+                            }) {
+                                window.resize(size(window.viewport_size().width, px(height)));
+                            }
+                            reader.configure(config, window, cx)
+                        })
+                        .ok()
+                        .flatten();
+                self.notice = Some(format!("已应用{}预设", ["终端", "编辑器", "浏览器"][index]));
+                native::topmost(hwnd, true);
+                return;
+            }
             Action::OneLine => {
                 let _ = self.reader.update(cx, |_, window, _| {
                     window.resize(size(
@@ -454,7 +650,11 @@ fn open_panel(cx: &mut App, error: Option<String>) {
     let Some(reader) = find::<Reader>(cx) else {
         return;
     };
-    let bounds = Bounds::centered(None, size(px(512.), px(600.)), cx);
+    let _ = reader.update(cx, |reader, _, _| {
+        reader.panel_open = true;
+        reader.auto_timer = None;
+    });
+    let bounds = Bounds::centered(None, size(px(748.), px(560.)), cx);
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -470,10 +670,12 @@ fn open_panel(cx: &mut App, error: Option<String>) {
             let focus = cx.focus_handle();
             focus.focus(window);
             cx.new(|_| Panel {
+                section: Section::Reading,
                 directory: None,
                 reader,
                 focus,
                 recording: None,
+                notice: None,
                 error,
             })
         },
@@ -555,6 +757,35 @@ fn start(cx: &mut App, mut settings: Settings) {
                     while let Ok(command) = events.recv().await {
                         let _ = cx.update(|cx| match command {
                             tray::Command::Settings => open_panel(cx, None),
+                            tray::Command::ClickThrough
+                            | tray::Command::AutoTurn
+                            | tray::Command::AutoColor => {
+                                if let Some(reader) = find::<Reader>(cx) {
+                                    let error = reader
+                                        .update(cx, |reader, window, cx| {
+                                            let mut config = reader.settings.config.clone();
+                                            if matches!(command, tray::Command::ClickThrough) {
+                                                config.click_through = !config.click_through;
+                                            } else if matches!(command, tray::Command::AutoColor) {
+                                                config.auto_color = !config.auto_color;
+                                            } else {
+                                                config.auto_turn = !config.auto_turn;
+                                            }
+                                            reader.configure(config, window, cx)
+                                        })
+                                        .ok()
+                                        .flatten();
+                                    if let Some(panel) = find::<Panel>(cx) {
+                                        let _ = panel.update(cx, |panel, _, cx| {
+                                            panel.error = error;
+                                            panel.notice = None;
+                                            cx.notify();
+                                        });
+                                    } else if error.is_some() {
+                                        open_panel(cx, error);
+                                    }
+                                }
+                            }
                             tray::Command::Toggle => {
                                 if let Some(reader) = find::<Reader>(cx) {
                                     let _ = reader.update(cx, |reader, window, _| {
@@ -571,12 +802,22 @@ fn start(cx: &mut App, mut settings: Settings) {
                 })
                 .detach();
             }
-            native::topmost(native::hwnd(window), settings.config.topmost);
+            let config = &mut settings.config;
+            config.click_through &= tray::available();
+            if !frame::configure(native::hwnd(window), config.click_through, config.snap) {
+                config.click_through = false;
+                config.snap = false;
+            }
+            tray::sync(config);
+            native::topmost(native::hwnd(window), config.topmost);
             let focus = cx.focus_handle();
             focus.focus(window);
             cx.new(|cx| {
                 cx.observe_window_bounds(window, |reader: &mut Reader, window, cx| {
                     reader.remember_bounds(window);
+                    if reader.auto_timer.take().is_some() {
+                        cx.notify();
+                    }
                     reader.pending_save = Some(cx.spawn(async move |reader, cx| {
                         cx.background_executor()
                             .timer(std::time::Duration::from_millis(300))
@@ -599,7 +840,14 @@ fn start(cx: &mut App, mut settings: Settings) {
                     hotkeys,
                     visible: true,
                     pending_save: None,
+                    auto_timer: None,
+                    color_task: None,
+                    sampled_color: None,
+                    panel_open: false,
                 };
+                reader
+                    .pager
+                    .set_smart_break(reader.settings.config.smart_break);
                 if let Some((path, text)) = current {
                     reader.open(path, text);
                 }
@@ -610,9 +858,11 @@ fn start(cx: &mut App, mut settings: Settings) {
     .expect("无法创建阅读窗口");
     cx.on_window_closed(|cx| {
         if let Some(reader) = find::<Reader>(cx) {
-            let _ = reader.update(cx, |reader, window, _| {
+            let _ = reader.update(cx, |reader, window, cx| {
+                reader.panel_open = false;
                 let _ = reader.hotkeys.set(&reader.settings.config.keys);
                 reader.show(window, true);
+                cx.notify();
             });
         } else {
             cx.quit();
@@ -629,21 +879,153 @@ fn start(cx: &mut App, mut settings: Settings) {
 fn window_smoke() {
     use std::time::Duration;
     use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    struct Background(u32);
+    impl Render for Background {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().bg(rgb(self.0))
+        }
+    }
     let passed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let result = passed.clone();
     Application::new().run(move |cx| {
-        start(cx, Settings::default());
+        let mut settings = Settings::default();
+        settings.config.keys = Default::default();
+        start(cx, settings);
         cx.spawn(async move |cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(400))
                 .await;
+            let panel = cx.update(|cx| find::<Panel>(cx).unwrap()).unwrap();
+            for (width, height) in [(350., 340.), (748., 560.)] {
+                panel
+                    .update(cx, |_, window, _| {
+                        window.resize(size(px(width), px(height)))
+                    })
+                    .unwrap();
+                cx.background_executor()
+                    .timer(Duration::from_millis(180))
+                    .await;
+                for section in [
+                    Section::Reading,
+                    Section::Appearance,
+                    Section::Scenes,
+                    Section::Shortcuts,
+                ] {
+                    panel
+                        .update(cx, |panel, window, cx| {
+                            assert_eq!(window.viewport_size().width < px(660.), width < 660.);
+                            panel.act(Action::Navigate(section), window, cx);
+                            assert_eq!(panel.section, section);
+                            assert_eq!(section.next(false).next(true), section);
+                        })
+                        .unwrap();
+                    cx.background_executor()
+                        .timer(Duration::from_millis(110))
+                        .await;
+                }
+                panel
+                    .update(cx, |panel, window, cx| {
+                        panel.act(Action::Record(1), window, cx);
+                        assert_eq!(panel.recording, Some(1));
+                        panel.act(Action::Navigate(Section::Reading), window, cx);
+                        assert!(panel.recording.is_none());
+                        assert!(panel.error.is_none());
+                    })
+                    .unwrap();
+            }
             cx.update(|cx| {
                 let panel = find::<Panel>(cx).unwrap();
                 panel
                     .update(cx, |panel, window, cx| {
                         eprintln!("panel: {:?}, {:?}", window.viewport_size(), panel.error);
+                        panel
+                            .reader
+                            .update(cx, |reader, window, cx| {
+                                let mut config = reader.settings.config.clone();
+                                config.opacity = 100;
+                                config.auto_color = true;
+                                config.bg = 0xffffff;
+                                config.fg = 0x396235;
+                                reader.configure(config.clone(), window, cx);
+                                assert_eq!(reader.text_color(window, cx), 0);
+                                config.bg = 0;
+                                reader.configure(config, window, cx);
+                                assert_eq!(reader.text_color(window, cx), 0xffffff);
+                            })
+                            .unwrap();
+                        panel.act(Action::AutoColor, window, cx);
+                        panel
+                            .reader
+                            .update(cx, |reader, window, cx| {
+                                assert_eq!(reader.text_color(window, cx), 0x396235);
+                            })
+                            .unwrap();
+                        panel.act(Action::AutoColor, window, cx);
                         panel.act(Action::Opacity(0), window, cx);
+                        panel
+                            .reader
+                            .update(cx, |reader, window, cx| {
+                                reader.text_color(window, cx);
+                                assert!(reader.color_task.is_some());
+                            })
+                            .unwrap();
+                        panel.act(Action::AutoColor, window, cx);
+                        panel
+                            .reader
+                            .update(cx, |reader, window, cx| {
+                                assert_eq!(reader.text_color(window, cx), 0x396235);
+                                assert!(reader.color_task.is_none());
+                                assert!(reader.sampled_color.is_none());
+                                assert!(!Settings::load().config.auto_color);
+                            })
+                            .unwrap();
+                        panel.act(Action::AutoColor, window, cx);
                         panel.act(Action::TextOpacity(40), window, cx);
+                        panel.act(Action::SaveScene(1), window, cx);
+                        panel.act(Action::TextOpacity(90), window, cx);
+                        panel.act(Action::LoadScene(1), window, cx);
+                        assert_eq!(panel.snapshot(cx).0.text_opacity, 40);
+                        panel.act(Action::ClickThrough, window, cx);
+                        assert!(panel.snapshot(cx).0.click_through);
+                        panel.act(Action::ClickThrough, window, cx);
+                        panel.act(Action::AutoTurn, window, cx);
+                        panel.act(Action::LoadScene(0), window, cx);
+                    })
+                    .unwrap();
+            })
+            .unwrap();
+            cx.background_executor()
+                .timer(Duration::from_millis(300))
+                .await;
+            cx.update(|cx| {
+                find::<Panel>(cx)
+                    .unwrap()
+                    .update(cx, |panel, window, cx| {
+                        panel
+                            .reader
+                            .update(cx, |reader, window, _| {
+                                assert_eq!(reader.layout(window).1, 1)
+                            })
+                            .unwrap();
+                        panel.act(Action::LoadScene(2), window, cx);
+                    })
+                    .unwrap();
+            })
+            .unwrap();
+            cx.background_executor()
+                .timer(Duration::from_millis(300))
+                .await;
+            cx.update(|cx| {
+                find::<Panel>(cx)
+                    .unwrap()
+                    .update(cx, |panel, window, cx| {
+                        panel
+                            .reader
+                            .update(cx, |reader, window, _| {
+                                assert_eq!(reader.layout(window).1, 6)
+                            })
+                            .unwrap();
+                        panel.act(Action::LoadScene(1), window, cx);
                         panel.act(Action::OneLine, window, cx);
                         panel
                             .reader
@@ -677,6 +1059,7 @@ fn window_smoke() {
                         assert_eq!(reader.settings.config.opacity, 0);
                         assert_eq!(reader.settings.config.text_opacity, 40);
                         assert_eq!(reader.current_chapter(), 1);
+                        assert!(reader.settings.config.auto_turn);
                         let start = reader.pager.position();
                         reader.turn(true, window, cx);
                         assert!(reader.pager.position() > start);
@@ -705,6 +1088,124 @@ fn window_smoke() {
                     }
                 })
                 .unwrap();
+            }
+            let position = cx
+                .update(|cx| {
+                    let reader = find::<Reader>(cx).unwrap();
+                    reader
+                        .update(cx, |reader, window, _| {
+                            assert!(reader.auto_timer.is_some());
+                            reader.show(window, false);
+                            assert!(reader.auto_timer.is_none());
+                            reader.pager.position()
+                        })
+                        .unwrap()
+                })
+                .unwrap();
+            cx.background_executor()
+                .timer(Duration::from_millis(1150))
+                .await;
+            cx.update(|cx| {
+                find::<Reader>(cx)
+                    .unwrap()
+                    .update(cx, |reader, window, _| {
+                        assert_eq!(reader.pager.position(), position);
+                        reader.show(window, true);
+                    })
+                    .unwrap();
+            })
+            .unwrap();
+            cx.background_executor()
+                .timer(Duration::from_millis(1400))
+                .await;
+            cx.update(|cx| {
+                let reader = find::<Reader>(cx).unwrap().read(cx).unwrap();
+                assert!(reader.pager.position() > position);
+                assert!(!reader.pager.has_next());
+                assert!(reader.auto_timer.is_none());
+                assert_eq!(reader.settings.config.opacity, 0);
+                assert!(reader.color_task.is_some());
+                if !contrast::desktop_active() {
+                    return false;
+                }
+                let bounds = Bounds::centered(None, size(px(760.), px(220.)), cx);
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        titlebar: None,
+                        ..Default::default()
+                    },
+                    |window, cx| {
+                        native::topmost(native::hwnd(window), true);
+                        cx.new(|_| Background(0xffffff))
+                    },
+                )
+                .unwrap();
+                find::<Reader>(cx)
+                    .unwrap()
+                    .update(cx, |reader, window, _| {
+                        reader.show(window, true);
+                    })
+                    .unwrap();
+                true
+            })
+            .unwrap();
+            for background in [0xffffff, 0] {
+                if !contrast::desktop_active()
+                    || !cx.update(|cx| find::<Background>(cx).is_some()).unwrap()
+                {
+                    eprintln!("Desktop inactive, skipping live black/white window check");
+                    break;
+                }
+                cx.update(|cx| {
+                    find::<Background>(cx)
+                        .unwrap()
+                        .update(cx, |view, _, cx| {
+                            view.0 = background;
+                            cx.notify();
+                        })
+                        .unwrap();
+                })
+                .unwrap();
+                cx.background_executor()
+                    .timer(Duration::from_millis(950))
+                    .await;
+                let observed = cx
+                    .update(|cx| {
+                        use windows_sys::Win32::{
+                            Foundation::POINT, UI::WindowsAndMessaging::WindowFromPoint,
+                        };
+                        let bottom = find::<Background>(cx)
+                            .unwrap()
+                            .update(cx, |_, window, _| native::hwnd(window))
+                            .unwrap();
+                        find::<Reader>(cx)
+                            .unwrap()
+                            .update(cx, |reader, window, _| {
+                                let top = native::hwnd(window);
+                                let [left, upper, right, lower] = native::window_rect(top).unwrap();
+                                let center = POINT {
+                                    x: (left + right) / 2,
+                                    y: (upper + lower) / 2,
+                                };
+                                let above = POINT {
+                                    x: center.x,
+                                    y: upper - 15,
+                                };
+                                let visible = unsafe {
+                                    WindowFromPoint(center) as isize == top
+                                        && WindowFromPoint(above) as isize == bottom
+                                };
+                                visible.then_some(reader.sampled_color)
+                            })
+                            .unwrap()
+                    })
+                    .unwrap();
+                let Some(color) = observed else {
+                    eprintln!("Test windows occluded, skipping live black/white window check");
+                    break;
+                };
+                assert_eq!(color, Some(0xffffff ^ background));
             }
             cx.update(|cx| {
                 tray::remove();
