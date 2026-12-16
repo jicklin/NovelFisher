@@ -17,8 +17,7 @@ use settings::{Config, Scene, Settings};
 use std::{ops::Range, path::PathBuf, time::Duration};
 use unicode_segmentation::UnicodeSegmentation;
 
-const INTRO: &str =
-    "浮页　右键打开设置，选择本地 TXT 小说。\n拖动文字移动窗口，拖动边缘调整大小，滚轮翻页。";
+const INTRO: &str = "浮页　右键打开设置，选择本地 TXT 小说。\n左键点左侧回翻、右侧前翻，也可滚轮翻页。按住正文拖动窗口。";
 
 fn reading_time(text: &str, lines: &[Range<usize>], speed: u32) -> Duration {
     let mut count = 0u64;
@@ -689,7 +688,7 @@ fn main() {
 
 fn start(cx: &mut App, mut settings: Settings) {
     let mut error = None;
-    let mut hotkeys = {
+    let (mut hotkeys, page_events) = {
         let (sender, receiver) = async_channel::unbounded();
         cx.spawn(async move |cx| {
             while let Ok(index) = receiver.recv().await {
@@ -708,7 +707,7 @@ fn start(cx: &mut App, mut settings: Settings) {
             }
         })
         .detach();
-        Hotkeys::new(sender)
+        (Hotkeys::new(sender.clone()), sender)
     };
     if let Err(message) = hotkeys.set(&settings.config.keys) {
         error = Some(message);
@@ -751,7 +750,7 @@ fn start(cx: &mut App, mut settings: Settings) {
         },
         move |window, cx| {
             window.set_window_title("浮页");
-            frame::install(native::hwnd(window));
+            frame::install(native::hwnd(window), page_events);
             if let Some(events) = tray::install(native::hwnd(window)) {
                 cx.spawn(async move |cx| {
                     while let Ok(command) = events.recv().await {
@@ -1073,9 +1072,44 @@ fn window_smoke() {
                         assert_ne!(unsafe { IsWindowVisible(hwnd) }, 0);
                     })
                     .unwrap();
-                tray::test_click();
             })
             .unwrap();
+            let start = cx
+                .update(|cx| {
+                    find::<Reader>(cx)
+                        .unwrap()
+                        .read(cx)
+                        .unwrap()
+                        .pager
+                        .position()
+                })
+                .unwrap();
+            for (forward, offset, advanced) in
+                [(true, 50, false), (true, 0, true), (false, 0, false)]
+            {
+                cx.update(|cx| {
+                    find::<Reader>(cx)
+                        .unwrap()
+                        .update(cx, |_, window, _| {
+                            frame::test_click(native::hwnd(window) as _, forward, offset);
+                        })
+                        .unwrap();
+                })
+                .unwrap();
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                cx.update(|cx| {
+                    let reader = find::<Reader>(cx).unwrap().read(cx).unwrap();
+                    if advanced {
+                        assert!(reader.pager.position() > start);
+                    } else {
+                        assert_eq!(reader.pager.position(), start);
+                    }
+                })
+                .unwrap();
+            }
+            cx.update(|_| tray::test_click()).unwrap();
             for visible in [false, true] {
                 cx.background_executor()
                     .timer(Duration::from_millis(150))

@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="NovelFisher" Language="1033" Version="$(var.Version)"
+           Manufacturer="jicklin" UpgradeCode="F8D25D26-69E5-452C-9D48-AE81923263A8">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" InstallPrivileges="limited" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of NovelFisher is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/jicklin/NovelFisher" />
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="ProgramsFolder" Name="Programs">
+          <Directory Id="INSTALLDIR" Name="NovelFisher">
+            <Component Id="App" Guid="73BC8515-030B-4838-A5B2-CF47CFA60E87" Win64="yes">
+              <File Id="Reader" Source="$(var.ReaderExe)" Name="novel-fisher.exe" />
+              <File Id="License" Source="LICENSE" Name="LICENSE.txt" />
+              <Shortcut Id="Launcher" Directory="ProgramMenuFolder" Name="NovelFisher"
+                        Target="[#Reader]" WorkingDirectory="INSTALLDIR" />
+              <RegistryValue Root="HKCU" Key="Software\jicklin\NovelFisher" Name="Version"
+                             Type="string" Value="[ProductVersion]" KeyPath="yes" />
+              <RemoveFolder Id="RemoveInstallDir" Directory="INSTALLDIR" On="uninstall" />
+              <RemoveFolder Id="RemoveEmptyPrograms" Directory="ProgramsFolder" On="uninstall" />
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder" />
+    </Directory>
+    <Feature Id="Main" Title="NovelFisher" Level="1">
+      <ComponentRef Id="App" />
+    </Feature>
+  </Product>
+</Wix>

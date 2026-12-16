@@ -1,12 +1,18 @@
+use std::cell::{Cell, RefCell};
 use windows_sys::Win32::{
     Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SetLastError, WPARAM},
     Graphics::{
         Dwm::*,
-        Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
+        Gdi::{
+            ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+            MonitorFromPoint,
+        },
     },
     UI::{
-        HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
-        Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT},
+        HiDpi::{GetDpiForMonitor, GetDpiForWindow, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI},
+        Input::KeyboardAndMouse::{
+            GetCapture, GetKeyState, ReleaseCapture, SetCapture, VK_LBUTTON, VK_SHIFT,
+        },
         Shell::{DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::*,
     },
@@ -16,6 +22,51 @@ const FRAME_SUBCLASS: usize = 2;
 const CLICK_THROUGH: usize = 1;
 const SNAP: usize = 2;
 const CLICK_STYLES: u32 = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+
+thread_local! {
+    static PRESS: Cell<Option<LPARAM>> = const { Cell::new(None) };
+    static PAGE_EVENTS: RefCell<Option<async_channel::Sender<usize>>> = const { RefCell::new(None) };
+}
+
+fn screen_point(value: LPARAM) -> POINT {
+    POINT {
+        x: value as i16 as i32,
+        y: (value >> 16) as i16 as i32,
+    }
+}
+
+fn moved(hwnd: HWND, start: LPARAM, current: LPARAM) -> bool {
+    let origin = screen_point(start);
+    let mut point = screen_point(current);
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd);
+        ClientToScreen(hwnd, &mut point) == 0
+            || (origin.x - point.x).abs() >= GetSystemMetricsForDpi(SM_CXDRAG, dpi).max(1)
+            || (origin.y - point.y).abs() >= GetSystemMetricsForDpi(SM_CYDRAG, dpi).max(1)
+    }
+}
+
+#[cfg(test)]
+pub fn test_click(hwnd: HWND, forward: bool, offset: i32) {
+    let pack = |point: POINT| ((point.x & 0xffff) | (point.y << 16)) as LPARAM;
+    let mut client = RECT::default();
+    unsafe {
+        assert_ne!(GetClientRect(hwnd, &mut client), 0);
+        let mut point = POINT {
+            x: client.right * if forward { 3 } else { 1 } / 4,
+            y: client.bottom / 2,
+        };
+        let mut screen = point;
+        assert_ne!(ClientToScreen(hwnd, &mut screen), 0);
+        let region = SendMessageW(hwnd, WM_NCHITTEST, 0, pack(screen));
+        assert_eq!(region, HTCAPTION as isize);
+        SendMessageW(hwnd, WM_NCLBUTTONDOWN, region as usize, pack(screen));
+        assert_eq!(GetCapture(), hwnd);
+        point.x += offset;
+        SendMessageW(hwnd, WM_LBUTTONUP, 0, pack(point));
+        assert_ne!(GetCapture(), hwnd);
+    }
+}
 
 #[cfg(test)]
 pub fn verify_regions(hwnd: HWND) {
@@ -51,8 +102,9 @@ pub fn verify_regions(hwnd: HWND) {
     assert_eq!(hit((rect.left + rect.right) / 2, middle), HTCAPTION);
 }
 
-pub fn install(handle: isize) {
+pub fn install(handle: isize, events: async_channel::Sender<usize>) {
     let hwnd = handle as HWND;
+    PAGE_EVENTS.set(Some(events));
     unsafe {
         SetWindowSubclass(hwnd, Some(frame_proc), FRAME_SUBCLASS, 0);
         for (attribute, value) in [
@@ -167,12 +219,57 @@ unsafe extern "system" fn frame_proc(
         match message {
             WM_NCHITTEST if settings & CLICK_THROUGH != 0 => return HTTRANSPARENT as LRESULT,
             WM_MOUSEACTIVATE if settings & CLICK_THROUGH != 0 => return MA_NOACTIVATE as LRESULT,
-            WM_NCLBUTTONDOWN if settings & CLICK_THROUGH != 0 => return 0,
+            WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if settings & CLICK_THROUGH != 0 => return 0,
+            WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if key == HTCAPTION as usize => {
+                SetCapture(hwnd);
+                if GetCapture() == hwnd {
+                    PRESS.set(Some(value));
+                }
+                return 0;
+            }
+            WM_MOUSEMOVE if PRESS.get().is_some() => {
+                if let Some(start) = PRESS.get().filter(|start| moved(hwnd, *start, value)) {
+                    PRESS.set(None);
+                    ReleaseCapture();
+                    if settings & CLICK_THROUGH == 0 && GetKeyState(VK_LBUTTON as i32) < 0 {
+                        return DefWindowProcW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, start);
+                    }
+                }
+                return 0;
+            }
+            WM_LBUTTONUP if PRESS.get().is_some() => {
+                let start = PRESS.take();
+                ReleaseCapture();
+                let mut client = RECT::default();
+                let point = screen_point(value);
+                if settings & CLICK_THROUGH == 0
+                    && start.is_some_and(|start| !moved(hwnd, start, value))
+                    && GetClientRect(hwnd, &mut client) != 0
+                    && inside(client, point)
+                {
+                    let forward = point.x >= client.right / 2;
+                    PAGE_EVENTS.with_borrow(|events| {
+                        if let Some(events) = events {
+                            let _ = events.try_send(usize::from(forward));
+                        }
+                    });
+                }
+                return 0;
+            }
+            WM_CAPTURECHANGED | WM_CANCELMODE | WM_NCDESTROY => {
+                PRESS.set(None);
+                if message == WM_NCDESTROY {
+                    PAGE_EVENTS.set(None);
+                    RemoveWindowSubclass(hwnd, Some(frame_proc), FRAME_SUBCLASS);
+                }
+            }
             WM_NCHITTEST => {
                 let mut rect = RECT::default();
                 if GetWindowRect(hwnd, &mut rect) != 0 {
-                    let mouse_x = value as i16 as i32;
-                    let mouse_y = (value >> 16) as i16 as i32;
+                    let POINT {
+                        x: mouse_x,
+                        y: mouse_y,
+                    } = screen_point(value);
                     let edge = (GetDpiForWindow(hwnd) as i32 * 5 / 96).max(4);
                     return match (
                         mouse_x < rect.left + edge,
@@ -198,9 +295,6 @@ unsafe extern "system" fn frame_proc(
                     snap_window(hwnd, &mut *(value as *mut RECT));
                 }
                 return 1;
-            }
-            WM_NCDESTROY => {
-                RemoveWindowSubclass(hwnd, Some(frame_proc), FRAME_SUBCLASS);
             }
             _ => {}
         }
