@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::{
     Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SetLastError, WPARAM},
     Graphics::{
@@ -11,7 +12,8 @@ use windows_sys::Win32::{
     UI::{
         HiDpi::{GetDpiForMonitor, GetDpiForWindow, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI},
         Input::KeyboardAndMouse::{
-            GetCapture, GetKeyState, ReleaseCapture, SetCapture, VK_LBUTTON, VK_SHIFT,
+            GetCapture, GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, VK_LBUTTON,
+            VK_SHIFT,
         },
         Shell::{DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::*,
@@ -22,10 +24,59 @@ const FRAME_SUBCLASS: usize = 2;
 const CLICK_THROUGH: usize = 1;
 const SNAP: usize = 2;
 const CLICK_STYLES: u32 = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+const CLICK_TIMER: usize = 0x4e46;
+pub const HIDE: usize = 4;
+
+#[derive(Clone, Copy)]
+struct Press {
+    position: LPARAM,
+    deadline: Instant,
+}
 
 thread_local! {
-    static PRESS: Cell<Option<LPARAM>> = const { Cell::new(None) };
+    static PRESS: Cell<Option<Press>> = const { Cell::new(None) };
+    static PENDING_CLICK: Cell<Option<(Press, bool)>> = const { Cell::new(None) };
     static PAGE_EVENTS: RefCell<Option<async_channel::Sender<usize>>> = const { RefCell::new(None) };
+}
+
+fn send_event(index: usize) {
+    PAGE_EVENTS.with_borrow(|events| {
+        if let Some(events) = events {
+            let _ = events.try_send(index);
+        }
+    });
+}
+
+fn take_click(hwnd: HWND) -> Option<(Press, bool)> {
+    let click = PENDING_CLICK.take()?;
+    unsafe { KillTimer(hwnd, CLICK_TIMER) };
+    Some(click)
+}
+
+fn schedule_click(hwnd: HWND, press: Press, forward: bool) {
+    let remaining = press.deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero()
+        || unsafe { SetTimer(hwnd, CLICK_TIMER, remaining.as_millis() as u32 + 1, None) } == 0
+    {
+        send_event(usize::from(forward));
+    } else {
+        PENDING_CLICK.set(Some((press, forward)));
+    }
+}
+
+pub fn clicking() -> bool {
+    PRESS.get().is_some() || PENDING_CLICK.get().is_some()
+}
+
+fn double_click(hwnd: HWND, previous: Press, position: LPARAM) -> bool {
+    let first = screen_point(previous.position);
+    let second = screen_point(position);
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd);
+        Instant::now() <= previous.deadline
+            && (first.x - second.x).abs() * 2 <= GetSystemMetricsForDpi(SM_CXDOUBLECLK, dpi)
+            && (first.y - second.y).abs() * 2 <= GetSystemMetricsForDpi(SM_CYDOUBLECLK, dpi)
+    }
 }
 
 fn screen_point(value: LPARAM) -> POINT {
@@ -65,6 +116,23 @@ pub fn test_click(hwnd: HWND, forward: bool, offset: i32) {
         point.x += offset;
         SendMessageW(hwnd, WM_LBUTTONUP, 0, pack(point));
         assert_ne!(GetCapture(), hwnd);
+    }
+}
+
+#[cfg(test)]
+pub fn test_double_click(hwnd: HWND) {
+    test_click(hwnd, true, 0);
+    let mut client = RECT::default();
+    unsafe {
+        assert_ne!(GetClientRect(hwnd, &mut client), 0);
+        let mut point = POINT {
+            x: client.right * 3 / 4,
+            y: client.bottom / 2,
+        };
+        assert_ne!(ClientToScreen(hwnd, &mut point), 0);
+        let packed = ((point.x & 0xffff) | (point.y << 16)) as LPARAM;
+        SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, packed);
+        assert!(!clicking());
     }
 }
 
@@ -130,6 +198,9 @@ pub fn configure(handle: isize, click_through: bool, snap: bool) -> bool {
             return false;
         }
         let was_click_through = previous & CLICK_THROUGH != 0;
+        if click_through {
+            take_click(hwnd);
+        }
         let snap_flag = if snap { SNAP } else { 0 };
         if click_through == was_click_through {
             let next = (previous & !SNAP) | snap_flag;
@@ -221,43 +292,72 @@ unsafe extern "system" fn frame_proc(
             WM_MOUSEACTIVATE if settings & CLICK_THROUGH != 0 => return MA_NOACTIVATE as LRESULT,
             WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if settings & CLICK_THROUGH != 0 => return 0,
             WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if key == HTCAPTION as usize => {
+                if let Some((previous, forward)) = take_click(hwnd) {
+                    if message == WM_NCLBUTTONDBLCLK || double_click(hwnd, previous, value) {
+                        send_event(HIDE);
+                        return 0;
+                    }
+                    send_event(usize::from(forward));
+                }
                 SetCapture(hwnd);
                 if GetCapture() == hwnd {
-                    PRESS.set(Some(value));
+                    PRESS.set(Some(Press {
+                        position: value,
+                        deadline: Instant::now()
+                            + Duration::from_millis(u64::from(GetDoubleClickTime())),
+                    }));
                 }
                 return 0;
             }
             WM_MOUSEMOVE if PRESS.get().is_some() => {
-                if let Some(start) = PRESS.get().filter(|start| moved(hwnd, *start, value)) {
+                if let Some(start) = PRESS
+                    .get()
+                    .filter(|start| moved(hwnd, start.position, value))
+                {
                     PRESS.set(None);
                     ReleaseCapture();
                     if settings & CLICK_THROUGH == 0 && GetKeyState(VK_LBUTTON as i32) < 0 {
-                        return DefWindowProcW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, start);
+                        return DefWindowProcW(
+                            hwnd,
+                            WM_NCLBUTTONDOWN,
+                            HTCAPTION as usize,
+                            start.position,
+                        );
                     }
                 }
                 return 0;
             }
             WM_LBUTTONUP if PRESS.get().is_some() => {
-                let start = PRESS.take();
+                let Some(start) = PRESS.take() else {
+                    return 0;
+                };
                 ReleaseCapture();
                 let mut client = RECT::default();
                 let point = screen_point(value);
                 if settings & CLICK_THROUGH == 0
-                    && start.is_some_and(|start| !moved(hwnd, start, value))
+                    && !moved(hwnd, start.position, value)
                     && GetClientRect(hwnd, &mut client) != 0
                     && inside(client, point)
                 {
-                    let forward = point.x >= client.right / 2;
-                    PAGE_EVENTS.with_borrow(|events| {
-                        if let Some(events) = events {
-                            let _ = events.try_send(usize::from(forward));
-                        }
-                    });
+                    schedule_click(hwnd, start, point.x >= client.right / 2);
                 }
                 return 0;
             }
+            WM_TIMER if key == CLICK_TIMER => {
+                if let Some((click, forward)) = take_click(hwnd) {
+                    schedule_click(hwnd, click, forward);
+                }
+                return 0;
+            }
+            WM_SHOWWINDOW if key == 0 => {
+                PRESS.set(None);
+                take_click(hwnd);
+            }
             WM_CAPTURECHANGED | WM_CANCELMODE | WM_NCDESTROY => {
                 PRESS.set(None);
+                if message != WM_CAPTURECHANGED {
+                    take_click(hwnd);
+                }
                 if message == WM_NCDESTROY {
                     PAGE_EVENTS.set(None);
                     RemoveWindowSubclass(hwnd, Some(frame_proc), FRAME_SUBCLASS);

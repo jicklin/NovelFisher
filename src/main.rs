@@ -17,7 +17,7 @@ use settings::{Config, Scene, Settings};
 use std::{ops::Range, path::PathBuf, time::Duration};
 use unicode_segmentation::UnicodeSegmentation;
 
-const INTRO: &str = "浮页　右键打开设置，选择本地 TXT 小说。\n左键点左侧回翻、右侧前翻，也可滚轮翻页。按住正文拖动窗口。";
+const INTRO: &str = "浮页　右键打开设置，选择本地 TXT 小说。\n单击左右翻页，双击隐藏，点击托盘图标恢复。按住正文拖动窗口。";
 
 fn reading_time(text: &str, lines: &[Range<usize>], speed: u32) -> Duration {
     let mut count = 0u64;
@@ -212,7 +212,10 @@ impl Reader {
         self.auto_timer = Some(cx.spawn_in(window, async move |reader, cx| {
             cx.background_executor().timer(delay).await;
             let _ = reader.update_in(cx, |reader, window, cx| {
-                if reader.can_auto_turn() {
+                if frame::clicking() {
+                    reader.auto_timer = None;
+                    cx.notify();
+                } else if reader.can_auto_turn() {
                     reader.turn(true, window, cx);
                 }
             });
@@ -700,6 +703,7 @@ fn start(cx: &mut App, mut settings: Settings) {
                         let _ = reader.update(cx, |reader, window, cx| match index {
                             0 | 1 => reader.turn(index == 1, window, cx),
                             2 => reader.show(window, !reader.visible),
+                            frame::HIDE => reader.show(window, false),
                             _ => {}
                         });
                     }
@@ -1084,6 +1088,11 @@ fn window_smoke() {
                         .position()
                 })
                 .unwrap();
+            let click_wait = Duration::from_millis(
+                150 + u64::from(unsafe {
+                    windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime()
+                }),
+            );
             for (forward, offset, advanced) in
                 [(true, 50, false), (true, 0, true), (false, 0, false)]
             {
@@ -1097,7 +1106,11 @@ fn window_smoke() {
                 })
                 .unwrap();
                 cx.background_executor()
-                    .timer(Duration::from_millis(100))
+                    .timer(if offset == 0 {
+                        click_wait
+                    } else {
+                        Duration::from_millis(100)
+                    })
                     .await;
                 cx.update(|cx| {
                     let reader = find::<Reader>(cx).unwrap().read(cx).unwrap();
@@ -1109,14 +1122,31 @@ fn window_smoke() {
                 })
                 .unwrap();
             }
-            cx.update(|_| tray::test_click()).unwrap();
+            cx.update(|cx| {
+                find::<Reader>(cx)
+                    .unwrap()
+                    .update(cx, |_, window, _| {
+                        frame::test_double_click(native::hwnd(window) as _);
+                    })
+                    .unwrap();
+            })
+            .unwrap();
             for visible in [false, true] {
                 cx.background_executor()
                     .timer(Duration::from_millis(150))
                     .await;
                 cx.update(|cx| {
                     let reader = find::<Reader>(cx).unwrap();
-                    assert_eq!(reader.read(cx).unwrap().visible, visible);
+                    reader
+                        .update(cx, |reader, window, _| {
+                            assert_eq!(reader.visible, visible);
+                            assert_eq!(
+                                unsafe { IsWindowVisible(native::hwnd(window) as _) } != 0,
+                                visible
+                            );
+                            assert_eq!(reader.pager.position(), start);
+                        })
+                        .unwrap();
                     if !visible {
                         tray::test_click();
                     }
